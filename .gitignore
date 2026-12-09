@@ -1,0 +1,17 @@
+﻿.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+node_modules/
+*.bak
+fix_*.py
+clean_*.py
+apply_*.py
+solve_*.py
+run_final.py
+finish_all.py
+patch_*.py
