@@ -1,7 +1,7 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import csv
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 from typing import Any
@@ -10,6 +10,16 @@ from ..infrastructure.config import get_settings
 from ..models import Announcement, Opportunity, RawAnnouncement
 from .extraction import extract_announcement
 from .grouping import group_announcements
+
+
+def _json_safe(val: Any) -> Any:
+    if isinstance(val, (datetime, date)):
+        return val.isoformat()
+    if isinstance(val, dict):
+        return {k: _json_safe(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_json_safe(x) for x in val]
+    return val
 
 
 def _parse_published_at(raw_value: str | None) -> datetime:
@@ -37,10 +47,10 @@ def _serialize_opportunity(opp: Opportunity) -> dict[str, Any]:
         "announcements": [
             {
                 "source_id": ann.source_id,
-                "published_at": ann.published_at.isoformat(),
+                "published_at": _json_safe(ann.published_at),
                 "content": ann.content,
                 "facts": {
-                    k: {"value": v.value, "quote": v.quote}
+                    k: {"value": _json_safe(v.value), "quote": v.quote}
                     for k, v in ann.facts.items()
                 },
                 "warnings": list(ann.warnings),
@@ -48,11 +58,11 @@ def _serialize_opportunity(opp: Opportunity) -> dict[str, Any]:
             for ann in opp.announcements
         ],
         "facts": {
-            k: {"value": v.value, "quote": v.quote}
+            k: {"value": _json_safe(v.value), "quote": v.quote}
             for k, v in opp.facts.items()
         },
         "conflicts": sorted(opp.conflicts),
-        "conflict_values": {k: list(v) for k, v in opp.conflict_values.items()},
+        "conflict_values": {k: _json_safe(list(v)) for k, v in opp.conflict_values.items()},
         "warnings": list(opp.warnings),
     }
 
@@ -73,7 +83,7 @@ def prepare(raw_csv: Path, out_dir: Path) -> None:
                     source_type=str(row.get("source_type") or "unknown"),
                     source_name=str(row.get("source_name") or "unknown"),
                     published_at=str(row.get("published_at") or ""),
-                    content=content,  # يُحفظ كما هو دون أي تعديل
+                    content=content,
                 )
             )
 
@@ -85,7 +95,6 @@ def prepare(raw_csv: Path, out_dir: Path) -> None:
             ann = extract_announcement(item)
             announcements.append(ann)
         except NotImplementedError:
-            # مسار مبدئي يبقي النص الأصلي والبيانات الأساسية لحين اكتمال extraction.py
             announcements.append(
                 Announcement(
                     source_id=item.source_id,
@@ -101,7 +110,6 @@ def prepare(raw_csv: Path, out_dir: Path) -> None:
     try:
         opportunities = group_announcements(announcements)
     except NotImplementedError:
-        # مسار مبدئي يجمع كل إعلان في فرصة مستقلة لحين اكتمال grouping.py
         opportunities = []
         for i, ann in enumerate(announcements, start=1):
             opportunities.append(
@@ -116,7 +124,6 @@ def prepare(raw_csv: Path, out_dir: Path) -> None:
                 )
             )
 
-    # ضمان تغطية كل source_id مرة واحدة فقط
     seen_sids: set[str] = set()
     clean_opportunities: list[Opportunity] = []
     for idx, opp in enumerate(opportunities, start=1):

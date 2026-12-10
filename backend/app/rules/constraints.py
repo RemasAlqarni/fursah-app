@@ -1,42 +1,134 @@
-"""Block: does an opportunity fit what the user asked for and who they are?
+﻿from __future__ import annotations
 
-Spec
-----
-check_constraints(opp, filters, profile) -> ConstraintResult
-
-Input:  an Opportunity, the SearchFilters from understanding, and the
-        UserProfile from the request (schemas.py).
-Output: verdict "fits", "fails" or "unknown", with `reasons` (why it fails),
-        `unknowns` (which fields the data does not state) and
-        `missing_profile_fields` (what the user would need to tell us).
-
-Rules of meaning (the check tests each one):
-- City: fits when the city is one the user asked for, or the opportunity can be
-  joined remotely (online, or remote participation allowed and attendance not
-  required). No city stated and not remote -> unknown.
-- Type and delivery mode: must be one asked for, when any were asked for.
-  A type in `excluded_types` fails.
-- Dates: the opportunity must fall inside available_from..available_to when
-  either is given. A missing start or end date -> unknown, not fits.
-- Budget: an unknown fee is not free. fee_sar missing -> unknown; fee_sar over
-  max_budget_sar -> fails; 0 fits any budget.
-- Duration: over max_duration_days fails; missing -> unknown.
-- Skills: required_skills `[]` means none are needed -> fits. `None` means the
-  announcement does not say -> unknown. A required skill the profile lacks
-  fails; profile.skills None means the user has not said -> put "skills" in
-  missing_profile_fields.
-- Eligibility (who may apply) is not registration status. Registration is the
-  availability block's job; do not check it here.
-- A field in `opp.conflicts` that a filter depends on -> unknown.
-- Overall: any fail -> "fails"; else any unknown -> "unknown"; else "fits".
-
-Check: checks/test_constraints.py.
-"""
-from __future__ import annotations
+from datetime import date
+from typing import Any
 
 from ..models import ConstraintResult, Opportunity, SearchFilters
 from ..schemas import UserProfile
 
 
-def check_constraints(opp: Opportunity, filters: SearchFilters, profile: UserProfile) -> ConstraintResult:
-    raise NotImplementedError("check_constraints")
+def _norm(val: Any) -> str:
+    if val is None:
+        return ""
+    return " ".join(str(val).strip().lower().split())
+
+
+def _is_conflict(opp: Opportunity, field_name: str) -> bool:
+    return field_name in getattr(opp, "conflicts", set())
+
+
+def _to_date(val: Any) -> date | None:
+    if isinstance(val, date):
+        return val
+    if isinstance(val, str) and val.strip():
+        try:
+            return date.fromisoformat(val.strip()[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def check_constraints(
+    opportunity: Opportunity,
+    filters: SearchFilters,
+    profile: UserProfile,
+) -> ConstraintResult:
+    reasons: list[str] = []
+    unknowns: list[str] = []
+    missing_profile_fields: list[str] = []
+
+    opp_type = opportunity.value("opportunity_type")
+    city = opportunity.value("city")
+    delivery_mode = opportunity.value("delivery_mode")
+    phys_req = opportunity.value("physical_attendance_required")
+    remote_ok = opportunity.value("remote_participation_allowed")
+    start_dt = _to_date(opportunity.value("start_date"))
+    end_dt = _to_date(opportunity.value("end_date"))
+    duration = opportunity.value("duration_days")
+    fee = opportunity.value("fee_sar")
+    req_skills = opportunity.value("required_skills")
+
+    if filters.opportunity_types:
+        if _is_conflict(opportunity, "opportunity_type") or opp_type is None:
+            unknowns.append("opportunity_type")
+        elif str(opp_type) not in filters.opportunity_types:
+            reasons.append("opportunity_type does not match requested types")
+
+    if filters.excluded_types:
+        if opp_type is not None and str(opp_type) in filters.excluded_types:
+            reasons.append("opportunity_type is excluded")
+
+    if filters.delivery_modes:
+        if _is_conflict(opportunity, "delivery_mode") or delivery_mode is None:
+            unknowns.append("delivery_mode")
+        elif str(delivery_mode) not in filters.delivery_modes:
+            reasons.append("delivery_mode does not match requested modes")
+
+    if filters.cities:
+        wanted_cities = {_norm(c) for c in filters.cities if _norm(c)}
+        mode_norm = _norm(delivery_mode)
+        can_join_remotely = (mode_norm == "online") or (
+            remote_ok is True and phys_req is not True
+        )
+        if not can_join_remotely:
+            if _is_conflict(opportunity, "city") or city is None or not _norm(city):
+                unknowns.append("city")
+            elif _norm(city) not in wanted_cities:
+                reasons.append("city does not match requested cities")
+
+    if filters.available_from is not None:
+        if _is_conflict(opportunity, "start_date") or start_dt is None:
+            unknowns.append("start_date")
+        elif start_dt < filters.available_from:
+            reasons.append("start_date is earlier than available_from")
+
+    if filters.available_to is not None:
+        if _is_conflict(opportunity, "end_date") or end_dt is None:
+            unknowns.append("end_date")
+        elif end_dt > filters.available_to:
+            reasons.append("end_date is later than available_to")
+
+    if filters.max_budget_sar is not None:
+        if _is_conflict(opportunity, "fee_sar") or fee is None:
+            unknowns.append("fee_sar")
+        elif isinstance(fee, (int, float)) and float(fee) > float(filters.max_budget_sar):
+            reasons.append("fee_sar exceeds max_budget_sar")
+
+    if filters.max_duration_days is not None:
+        if _is_conflict(opportunity, "duration_days") or duration is None:
+            unknowns.append("duration_days")
+        elif isinstance(duration, (int, float)) and duration > filters.max_duration_days:
+            reasons.append("duration_days exceeds max_duration_days")
+
+    if req_skills is None:
+        if _is_conflict(opportunity, "required_skills") or (profile.skills and len(profile.skills) > 0):
+            unknowns.append("required_skills")
+    elif isinstance(req_skills, list) and len(req_skills) > 0:
+        if profile.skills is None:
+            missing_profile_fields.append("skills")
+            unknowns.append("required_skills")
+        else:
+            user_skill_names = {_norm(s.name) for s in profile.skills}
+            missing_req = [
+                str(sk) for sk in req_skills if _norm(sk) not in user_skill_names
+            ]
+            if missing_req:
+                reasons.append(f"missing required skills: {', '.join(missing_req)}")
+
+    dedup_reasons = list(dict.fromkeys(reasons))
+    dedup_unknowns = list(dict.fromkeys(unknowns))
+    dedup_missing_profile = list(dict.fromkeys(missing_profile_fields))
+
+    if dedup_reasons:
+        verdict = "fails"
+    elif dedup_unknowns:
+        verdict = "unknown"
+    else:
+        verdict = "fits"
+
+    return ConstraintResult(
+        verdict=verdict,
+        reasons=dedup_reasons,
+        unknowns=dedup_unknowns,
+        missing_profile_fields=dedup_missing_profile,
+    )
