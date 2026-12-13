@@ -1,11 +1,40 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 import json
 from pathlib import Path
+from typing import Any
 
 from .models import Announcement, Fact, Opportunity
+from .rules.availability import availability
 from .schemas import OpportunityDetailsResponse
+
+_DATE_FIELDS = {"start_date", "end_date", "registration_opens_date", "deadline_date"}
+_DATETIME_FIELDS = {"deadline_instant"}
+
+
+def _coerce_fact_value(field_name: str, val: Any) -> Any:
+    if isinstance(val, str) and val.strip():
+        s = val.strip()
+        if field_name in _DATETIME_FIELDS:
+            try:
+                return datetime.fromisoformat(s)
+            except ValueError:
+                return val
+        if field_name in _DATE_FIELDS:
+            try:
+                return date.fromisoformat(s[:10])
+            except ValueError:
+                return val
+    return val
+
+
+def _to_iso_or_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, (date, datetime)):
+        return val.isoformat()
+    return str(val)
 
 
 def _deserialize_opportunity(payload: dict) -> Opportunity:
@@ -15,7 +44,7 @@ def _deserialize_opportunity(payload: dict) -> Opportunity:
             published_at=datetime.fromisoformat(a["published_at"]),
             content=a["content"],
             facts={
-                k: Fact(value=v["value"], quote=v["quote"])
+                k: Fact(value=_coerce_fact_value(k, v["value"]), quote=v["quote"])
                 for k, v in a.get("facts", {}).items()
             },
             warnings=list(a.get("warnings", [])),
@@ -27,11 +56,14 @@ def _deserialize_opportunity(payload: dict) -> Opportunity:
         source_ids=list(payload.get("source_ids", [])),
         announcements=announcements,
         facts={
-            k: Fact(value=v["value"], quote=v["quote"])
+            k: Fact(value=_coerce_fact_value(k, v["value"]), quote=v["quote"])
             for k, v in payload.get("facts", {}).items()
         },
         conflicts=set(payload.get("conflicts", [])),
-        conflict_values={k: list(v) for k, v in payload.get("conflict_values", {}).items()},
+        conflict_values={
+            k: [_coerce_fact_value(k, item) for item in v]
+            for k, v in payload.get("conflict_values", {}).items()
+        },
         warnings=list(payload.get("warnings", [])),
     )
 
@@ -86,8 +118,12 @@ class OpportunityRepository:
         opp_type = opp.value("opportunity_type")
         city = opp.value("city")
         delivery_mode = opp.value("delivery_mode")
-        deadline = opp.value("deadline_date") or opp.value("deadline_instant")
+        start_date = _to_iso_or_str(opp.value("start_date"))
+        end_date = _to_iso_or_str(opp.value("end_date"))
+        deadline = _to_iso_or_str(opp.value("deadline_instant") or opp.value("deadline_date"))
         fee = opp.value("fee_sar")
+        app_url = opp.value("application_url")
+        avail_state = availability(opp, now).state
 
         warnings = list(opp.warnings)
         for field_name in sorted(opp.conflicts):
@@ -104,8 +140,11 @@ class OpportunityRepository:
             opportunity_type=str(opp_type) if opp_type is not None else None,
             location=str(city) if city is not None else None,
             delivery_mode=str(delivery_mode) if delivery_mode is not None else None,
-            deadline=str(deadline) if deadline is not None else None,
-            application_status=str(opp.value("registration_status") or "unknown"),
+            start_date=start_date,
+            end_date=end_date,
+            application_url=str(app_url) if app_url is not None else None,
+            deadline=deadline,
+            application_status=avail_state,
             cost=float(fee) if isinstance(fee, (int, float)) else None,
             source_ids=list(opp.source_ids),
             last_verified_at=now.isoformat(),

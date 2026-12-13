@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from datetime import date
 from typing import Any
@@ -26,6 +26,19 @@ def _to_date(val: Any) -> date | None:
         except ValueError:
             return None
     return None
+
+
+def _city_matches(opp_city: str, wanted_cities: set[str]) -> bool:
+    if not opp_city or not wanted_cities:
+        return False
+    if opp_city in wanted_cities:
+        return True
+    for w in wanted_cities:
+        if opp_city in w or w in opp_city:
+            return True
+        if ("مكة" in opp_city and "مكة" in w) or ("المدينة" in opp_city and "المدينة" in w):
+            return True
+    return False
 
 
 def check_constraints(
@@ -73,7 +86,7 @@ def check_constraints(
         if not can_join_remotely:
             if _is_conflict(opportunity, "city") or city is None or not _norm(city):
                 unknowns.append("city")
-            elif _norm(city) not in wanted_cities:
+            elif not _city_matches(_norm(city), wanted_cities):
                 reasons.append("city does not match requested cities")
 
     if filters.available_from is not None:
@@ -90,7 +103,7 @@ def check_constraints(
 
     if filters.max_budget_sar is not None:
         if _is_conflict(opportunity, "fee_sar") or fee is None:
-            unknowns.append("fee_sar")
+            reasons.append("fee_sar is unknown while max_budget_sar is requested")
         elif isinstance(fee, (int, float)) and float(fee) > float(filters.max_budget_sar):
             reasons.append("fee_sar exceeds max_budget_sar")
 

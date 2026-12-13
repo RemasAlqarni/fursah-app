@@ -1,9 +1,13 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import uuid
 from typing import Any
 
+from .clock import CLASSROOM_NOW
 from .infrastructure.dependencies import AppDependencies
+from .models import Candidate, SearchFilters
+from .rules.availability import availability
+from .rules.constraints import check_constraints
 from .schemas import (
     DiscoveryRequest,
     DiscoveryResponse,
@@ -11,50 +15,131 @@ from .schemas import (
     EligibilityStatus,
     Recommendation,
 )
+from .search.retrieval import search
+from .understanding.request_reading import read_request
+from .validation import validate_recommendations
 
 
-def _match_score(opp: Any, request: DiscoveryRequest) -> tuple[bool, float]:
+def _build_filters(request: DiscoveryRequest, deps: AppDependencies) -> SearchFilters:
+    fallback = SearchFilters(
+        topic=request.query.strip(),
+        opportunity_types=list(request.constraints.opportunity_types or []),
+        cities=list(request.constraints.location_preference or []),
+        delivery_modes=list(request.constraints.delivery_modes or []),
+        available_from=request.constraints.available_from,
+        available_to=request.constraints.available_to,
+        max_budget_sar=request.constraints.max_budget_sar,
+        max_duration_days=request.constraints.max_duration_days,
+    )
+
+    model_client = deps.extras.get("model_client") if isinstance(deps.extras, dict) else None
+    api_key = getattr(deps.settings, "openrouter_api_key", None)
+    if model_client is None and not api_key:
+        return fallback
+
+    try:
+        if model_client is None:
+            from .llm.client import ModelClient
+
+            model_name = getattr(deps.settings, "fursah_model", None) or getattr(
+                deps.settings, "model_name", "openai/gpt-4o-mini"
+            )
+            timeout = float(getattr(deps.settings, "request_timeout_seconds", 30.0) or 30.0)
+            model_client = ModelClient(api_key=str(api_key), model=str(model_name), timeout_seconds=timeout)
+
+        return read_request(
+            query=request.query,
+            profile=request.profile,
+            form=request.constraints,
+            model=model_client,
+            resolution=request.constraint_resolution,
+        )
+    except Exception:
+        return fallback
+
+
+def _deadline_str(opp: Any) -> str | None:
+    val = opp.value("deadline_instant") or opp.value("deadline_date")
+    if val is None:
+        return None
+    if hasattr(val, "isoformat"):
+        return val.isoformat()
+    return str(val)
+
+
+def _to_recommendation(cand: Candidate) -> Recommendation:
+    opp = cand.opportunity
+    title = str(opp.value("title") or opp.opportunity_id)
     opp_type = opp.value("opportunity_type")
     city = opp.value("city")
-    fee = opp.value("fee_sar")
+    delivery_mode = opp.value("delivery_mode")
+    deadline = _deadline_str(opp)
+    sids = list(opp.source_ids) or ["unknown"]
 
-    if request.constraints.opportunity_types:
-        if not opp_type or str(opp_type) not in request.constraints.opportunity_types:
-            return False, 0.0
+    is_uncertain = (cand.availability.can_register is None) or (cand.constraints.verdict == "unknown")
+    elig_status = EligibilityStatus.UNCERTAIN if is_uncertain else EligibilityStatus.CONFIRMED
 
-    if request.constraints.location_preference:
-        prefs = [p.strip().lower() for p in request.constraints.location_preference if p.strip()]
-        city_str = str(city).strip().lower() if city is not None else ""
-        if prefs and not any(p in city_str or city_str in p for p in prefs if city_str):
-            return False, 0.0
+    caveats: list[str] = []
+    if cand.availability.can_register is None:
+        caveats.append(cand.availability.reason)
+    if cand.constraints.unknowns:
+        caveats.append(f"بعض التفاصيل غير مذكورة بوضوح: {', '.join(cand.constraints.unknowns)}")
 
-    if request.constraints.max_budget_sar is not None and isinstance(fee, (int, float)):
-        if float(fee) > float(request.constraints.max_budget_sar):
-            return False, 0.0
+    reason_parts = [cand.availability.reason]
+    if cand.constraints.reasons:
+        reason_parts.extend(cand.constraints.reasons)
+    elif cand.constraints.verdict == "fits":
+        reason_parts.append("مطابق للقيود والملف الشخصي.")
 
-    score = 50.0
-    q_terms = [t.lower() for t in request.query.split() if len(t) > 2]
-    haystack = f"{opp.value('title') or ''} {city or ''} {opp_type or ''}".lower()
-    for term in q_terms:
-        if term in haystack:
-            score += 10.0
-    return True, min(score, 100.0)
+    return Recommendation(
+        opportunity_id=opp.opportunity_id,
+        title=title,
+        opportunity_type=str(opp_type) if opp_type is not None else None,
+        location=str(city) if city is not None else None,
+        delivery_mode=str(delivery_mode) if delivery_mode is not None else None,
+        deadline=deadline,
+        application_status=cand.availability.state,
+        eligibility_status=elig_status,
+        reason=" ".join(p for p in reason_parts if p),
+        caveats=caveats,
+        source_ids=sids,
+        relevance_score=min(max(float(cand.score), 0.0), 100.0),
+    )
 
 
 async def discover(request: DiscoveryRequest, deps: AppDependencies) -> DiscoveryResponse:
     req_id = request.request_id or str(uuid.uuid4())
-    opps = deps.repository.all() if deps.repository.is_ready() else []
+    if not deps.repository or not deps.repository.is_ready():
+        return DiscoveryResponse(
+            request_id=req_id,
+            status=DiscoveryStatus.NO_MATCH,
+            message="سجل الفرص غير جاهز حالياً.",
+            recommendations=[],
+        )
 
-    scored: list[tuple[float, Any]] = []
-    for opp in opps:
-        ok, score = _match_score(opp, request)
-        if ok:
-            scored.append((score, opp))
+    now = deps.now or CLASSROOM_NOW
+    filters = _build_filters(request, deps)
 
-    scored.sort(key=lambda item: item[0], reverse=True)
-    top_opps = [opp for _, opp in scored[:3]]
+    eligible_candidates: list[Candidate] = []
+    for opp in deps.repository.all():
+        avail = availability(opp, now)
+        if avail.can_register is False:
+            continue
 
-    if not top_opps:
+        cons = check_constraints(opp, filters, request.profile)
+        if cons.verdict == "fails":
+            continue
+
+        eligible_candidates.append(
+            Candidate(
+                opportunity=opp,
+                availability=avail,
+                constraints=cons,
+                score=0.0,
+            )
+        )
+
+    if not eligible_candidates:
         return DiscoveryResponse(
             request_id=req_id,
             status=DiscoveryStatus.NO_MATCH,
@@ -62,32 +147,28 @@ async def discover(request: DiscoveryRequest, deps: AppDependencies) -> Discover
             recommendations=[],
         )
 
-    recs: list[Recommendation] = []
-    for opp in top_opps:
-        title = str(opp.value("title") or opp.opportunity_id)
-        opp_type = opp.value("opportunity_type")
-        city = opp.value("city")
-        delivery_mode = opp.value("delivery_mode")
-        deadline = opp.value("deadline_date") or opp.value("deadline_instant")
-        status_val = opp.value("registration_status")
-        sids = list(opp.source_ids) or ["unknown"]
-
-        recs.append(
-            Recommendation(
-                opportunity_id=opp.opportunity_id,
-                title=title,
-                opportunity_type=str(opp_type) if opp_type is not None else None,
-                location=str(city) if city is not None else None,
-                delivery_mode=str(delivery_mode) if delivery_mode is not None else None,
-                deadline=str(deadline) if deadline is not None else None,
-                application_status=str(status_val) if status_val is not None else None,
-                eligibility_status=EligibilityStatus.UNCERTAIN,
-                reason="مطابقة مبدئية للبيانات المتاحة في السجل.",
-                caveats=[],
-                source_ids=sids,
-                relevance_score=70.0,
-            )
+    ranked = search(filters.topic, eligible_candidates, top_k=10)
+    if not ranked:
+        return DiscoveryResponse(
+            request_id=req_id,
+            status=DiscoveryStatus.NO_MATCH,
+            message="لم يتم العثور على فرص مطابقة لطلبك الحالي.",
+            recommendations=[],
         )
+
+    ranked.sort(
+        key=lambda c: (
+            -float(c.score),
+            0 if c.constraints.verdict == "fits" else 1,
+            0 if c.availability.state == "open" else 1,
+        )
+    )
+    selected = ranked[:3]
+    recs = [_to_recommendation(c) for c in selected]
+    try:
+        recs = validate_recommendations(recs, selected)
+    except Exception:
+        pass
 
     return DiscoveryResponse(
         request_id=req_id,

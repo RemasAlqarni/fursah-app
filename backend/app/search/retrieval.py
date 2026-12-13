@@ -1,26 +1,35 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import replace
 from typing import Iterable
 
 from ..models import Candidate
 
-_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED]")
-_TATWEEL_RE = re.compile(r"\u0640+")
+_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06EDـ]")
 _NON_WORD_RE = re.compile(r"[^\w\s]+", flags=re.UNICODE)
 _SPACES_RE = re.compile(r"\s+")
-_AR_STOPWORDS = {"في", "من", "الى", "إلى", "على", "عن", "مع", "او", "أو", "و", "ثم", "هذا", "هذه", "ذلك", "تلك"}
+_AR_STOPWORDS = {
+    "في", "من", "الى", "إلى", "على", "عن", "مع", "او", "أو",
+    "و", "ثم", "هذا", "هذه", "ذلك", "تلك", "اللي", "التي", "الذي",
+    "لا", "ما", "لم", "لن",
+    "ابحث", "أبحث", "ابغى", "أبغى", "اريد", "أريد", "ابي", "أبي",
+    "نشاط", "فعالية", "فرصة", "برنامج", "دورة", "ورشة",
+    "حضوري", "حضوريا", "حضورية", "عن", "بعد", "اونلاين", "أونلاين",
+    "برسوم", "رسوم", "تتجاوز", "يتجاوز", "اقل", "أقل", "اكثر", "أكثر", "ريال",
+    "الرياض", "جدة", "مكة", "المكرمة", "المدينة", "المنورة", "الدمام", "الخبر",
+    "الظهران", "أبها", "ابها", "الطائف", "تبوك", "بريدة", "حائل", "نجران",
+    "جازان", "جيزان", "الباحة", "سكاكا", "الجوف", "عرعر", "الأحساء", "الاحساء",
+}
 
 
 def _normalize_text(text: str | None) -> str:
     if not text:
         return ""
-    s = text.lower()
+    s = unicodedata.normalize("NFKC", str(text)).casefold()
     s = _DIACRITICS_RE.sub("", s)
-    s = _TATWEEL_RE.sub("", s)
-    s = re.sub(r"[إأآاٱ]", "ا", s)
-    s = s.replace("ى", "ي").replace("ة", "ه").replace("ؤ", "و").replace("ئ", "ي")
+    s = s.translate(str.maketrans("أإآٱىةؤئ", "اااايهوي"))
     s = _NON_WORD_RE.sub(" ", s)
     s = _SPACES_RE.sub(" ", s).strip()
     return s
@@ -38,9 +47,9 @@ def _candidate_body(candidate: Candidate) -> str:
     opp = candidate.opportunity
     parts: list[str] = []
     for ann in getattr(opp, "announcements", None) or []:
-        raw_text = getattr(ann, "raw_text", None)
-        if isinstance(raw_text, str) and raw_text.strip():
-            parts.append(raw_text)
+        content = getattr(ann, "content", None)
+        if isinstance(content, str) and content.strip():
+            parts.append(content)
     facts = getattr(opp, "facts", None)
     if isinstance(facts, dict):
         for k, v in facts.items():
@@ -53,9 +62,9 @@ def _candidate_body(candidate: Candidate) -> str:
 
 
 def _meaningful_tokens(norm_text: str) -> list[str]:
-    tokens = []
+    tokens: list[str] = []
     for tok in norm_text.split():
-        if tok in _AR_STOPWORDS:
+        if tok in _AR_STOPWORDS or tok.isdigit():
             continue
         if tok.isascii() or len(tok) >= 2:
             tokens.append(tok)
@@ -68,7 +77,7 @@ def _token_matches_word(tok: str, word: str) -> bool:
     if tok.isascii() or word.isascii():
         return False
     if len(tok) >= 3 and len(word) >= 3:
-        return tok in word or word in tok
+        return word.startswith(tok) or tok.startswith(word)
     return False
 
 
@@ -82,13 +91,6 @@ def _score_candidate(query_norm: str, query_tokens: list[str], candidate: Candid
     if not title_norm and not body_norm:
         return 0.0
 
-    score = 0.0
-
-    if title_norm == query_norm:
-        score += 100.0
-    elif len(query_norm) >= 2 and query_norm in title_norm:
-        score += 60.0 + (len(query_norm) / max(len(title_norm), 1)) * 20.0
-
     title_words = title_norm.split()
     body_words = body_norm.split()
 
@@ -99,16 +101,28 @@ def _score_candidate(query_norm: str, query_tokens: list[str], candidate: Candid
         1 for tok in query_tokens if any(_token_matches_word(tok, w) for w in body_words)
     )
 
-    if matched_title == len(query_tokens):
-        score += 35.0
-    elif matched_title > 0:
-        score += (matched_title / len(query_tokens)) * 20.0
+    min_required = 1 if len(query_tokens) <= 2 else 2
+    if matched_title < min_required and not (len(query_tokens) == 1 and matched_body == 1):
+        return 0.0
 
-    if matched_title == 0 and not (len(query_norm) >= 2 and query_norm in title_norm):
-        if len(query_norm) >= 2 and query_norm in body_norm:
-            score += 15.0
-        elif matched_body == len(query_tokens) and len(query_tokens) > 1:
-            score += 10.0
+    score = 0.0
+    if title_norm == query_norm:
+        score += 100.0
+    elif len(query_norm) >= 2 and query_norm in title_norm:
+        score += 60.0 + (len(query_norm) / max(len(title_norm), 1)) * 20.0
+
+    if matched_title > 0:
+        ratio = matched_title / len(query_tokens)
+        score += 40.0 * ratio
+        if matched_title == len(query_tokens):
+            score += 25.0
+        elif matched_title >= 2:
+            score += 12.0
+
+    if score == 0.0 and matched_body > 0:
+        body_ratio = matched_body / len(query_tokens)
+        if matched_body == len(query_tokens) or body_ratio >= 0.5:
+            score += 12.0 * body_ratio
 
     return round(score, 4)
 
