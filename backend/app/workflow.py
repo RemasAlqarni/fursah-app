@@ -129,6 +129,8 @@ async def discover(request: DiscoveryRequest, deps: AppDependencies) -> Discover
         cons = check_constraints(opp, filters, request.profile)
         if cons.verdict == "fails":
             continue
+        if filters.max_budget_sar is not None and "fee_sar" in cons.unknowns:
+            continue
 
         eligible_candidates.append(
             Candidate(

@@ -103,7 +103,7 @@ def check_constraints(
 
     if filters.max_budget_sar is not None:
         if _is_conflict(opportunity, "fee_sar") or fee is None:
-            reasons.append("fee_sar is unknown while max_budget_sar is requested")
+            unknowns.append("fee_sar")
         elif isinstance(fee, (int, float)) and float(fee) > float(filters.max_budget_sar):
             reasons.append("fee_sar exceeds max_budget_sar")
 
